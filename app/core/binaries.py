@@ -1,14 +1,15 @@
 """CloakBrowser binaries: present before they are needed, updated in the background, old versions pruned.
 
 Two builds live in the cache dir (~/.cloakbrowser, a Docker volume so they survive deploys):
-- keyless Chromium (the version pinned by the installed cloakbrowser package): every browser without the seat
-- Pro Chromium (latest build the license server offers): the one browser holding the license seat
+- Pro Chromium (v159-pro, latest build the license server offers): the single browser holding the license seat
+- Legacy keyless Chromium (v146, e.g. chromium-146.0.7680.177.5): preserved for non-Turnstile overflow / extra-proxy
+  workers launched directly via Playwright without consuming the single Pro seat.
 
 Launches never download (CLOAKBROWSER_AUTO_UPDATE=false keeps them on cached builds). Instead this module, at
 start-up and once a day, under the pool's launch lock so no Chromium starts mid-download:
-1. makes sure the keyless build of the installed package exists (a package upgrade brings a new one),
-2. with a valid key, moves the Pro build to the server's latest (check_for_pro_update ignores the freeze),
-3. deletes every other chromium-* build that no running process uses.
+1. with a valid key, ensures the Pro build is present and moves it to the server's latest,
+2. preserves any cached v146 build for keyless non-Turnstile overflow,
+3. deletes older obsolete chromium-* builds that no running process uses.
 """
 from __future__ import annotations
 
@@ -26,7 +27,10 @@ _INTERVAL_SEC = 24 * 3600
 def _in_use() -> set[Path]:
     """Binary dirs of running Chromium processes (never delete those)."""
     dirs: set[Path] = set()
-    for proc in Path("/proc").glob("[0-9]*"):
+    proc_root = Path("/proc")
+    if not proc_root.exists():
+        return dirs
+    for proc in proc_root.glob("[0-9]*"):
         try:
             exe = (proc / "cmdline").read_bytes().split(b"\0", 1)[0].decode(errors="replace")
         except OSError:
@@ -34,6 +38,30 @@ def _in_use() -> set[Path]:
         if "/chromium-" in exe:
             dirs.add(Path(exe).parent)
     return dirs
+
+
+def get_v146_binary_path() -> str | None:
+    """Locate a cached legacy keyless v146 Chromium binary in ~/.cloakbrowser for non-Turnstile overflow."""
+    override = os.getenv("CLOAKBROWSER_V146_BINARY_PATH", "").strip()
+    if override and Path(override).is_file():
+        return override
+    try:
+        from cloakbrowser.config import get_cache_dir
+        cache_dir = get_cache_dir()
+    except Exception:
+        cache_dir = Path.home() / ".cloakbrowser"
+    if not cache_dir.is_dir():
+        return None
+    candidates = sorted(
+        (d for d in cache_dir.glob("chromium-146*") if d.is_dir() and not d.name.endswith("-pro")),
+        reverse=True,
+    )
+    for build_dir in candidates:
+        for exe_name in ("chrome", "chrome.exe"):
+            exe = build_dir / exe_name
+            if exe.is_file():
+                return str(exe)
+    return None
 
 
 def _prepare_sync() -> dict:
@@ -44,43 +72,49 @@ def _prepare_sync() -> dict:
 
     report: dict = {}
     key = resolve_license_key(None)
+    cache_dir = get_cache_dir()
 
-    # 1. Keyless build for the installed package version. ensure_binary() takes the Pro path whenever a key is in
-    #    the environment, so hide it for this call (the caller holds the launch lock: no launch can see it missing)
-    saved = os.environ.pop("CLOAKBROWSER_LICENSE_KEY", None)
-    try:
-        report["keyless"] = download.ensure_binary(license_key=None)
-    except Exception as err:
-        report["keyless_error"] = str(err)[:200]
-    finally:
-        if saved:
-            os.environ["CLOAKBROWSER_LICENSE_KEY"] = saved
-
-    # 2. Pro build: track the server's latest while a key is valid
+    # 1. Pro build (v159-pro): ensure present and track latest while key is valid
     if key:
         try:
             info = validate_license(key)
             if info and info.valid:
-                report["pro_updated_to"] = download.check_for_pro_update(key)
-                report["pro"] = get_effective_version(pro=True)
+                report["pro_binary"] = download.ensure_binary(license_key=key)
+                updated = download.check_for_pro_update(key)
+                if updated:
+                    report["pro_updated_to"] = updated
+                report["pro"] = get_effective_version()
             else:
                 report["pro"] = "license not valid"
         except Exception as err:
             report["pro_error"] = str(err)[:200]
+    else:
+        report["pro"] = "no license key"
 
-    # 3. Prune: keep the current keyless and Pro builds and anything a running browser uses
-    keep = {get_binary_dir()} | _in_use()
-    keyless_marker = get_effective_version()
-    if keyless_marker:
-        keep.add(get_binary_dir(keyless_marker))
-    pro_version = get_effective_version(pro=True)
+    # 2. Check cached keyless v146 build (preserved for non-Turnstile overflow)
+    v146_exe = get_v146_binary_path()
+    report["v146_overflow"] = v146_exe or "not cached"
+
+    # 3. Prune obsolete builds while keeping active Pro, cached v146, and anything currently running
+    keep: set[Path] = _in_use()
+    pro_version = get_effective_version()
     if pro_version:
-        keep.add(get_binary_dir(pro_version, pro=True))
-    removed = []
-    for build in get_cache_dir().glob("chromium-*"):
-        if build.is_dir() and build not in keep:
-            shutil.rmtree(build, ignore_errors=True)
-            removed.append(build.name)
+        try:
+            keep.add(get_binary_dir(pro_version))
+        except TypeError:
+            pass
+    if v146_exe:
+        keep.add(Path(v146_exe).parent)
+
+    removed: list[str] = []
+    if cache_dir.is_dir():
+        for build in cache_dir.glob("chromium-*"):
+            if build.is_dir() and build not in keep:
+                # Never prune v146 keyless fallback builds
+                if build.name.startswith("chromium-146") and not build.name.endswith("-pro"):
+                    continue
+                shutil.rmtree(build, ignore_errors=True)
+                removed.append(build.name)
     report["pruned"] = removed
     return report
 

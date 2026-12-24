@@ -1,24 +1,31 @@
 """Standalone Turnstile token minting backing POST /solve-turnstile.
 
-cv3inx-style route interception: the target document is served a minimal host page from the siteurl's own origin
-(sitekey domain binding holds), the widget renders there, and a click loop coaxes managed widgets until the callback
-hands over the token.
+All Turnstile solves run strictly on the CloakBrowser Pro (v159-pro) browser via `pool.slot(..., require_pro=True)`
+so they never downgrade to v146.
 
-Tokens are single-use and expire after 300s, so they can never be shared or cached for reuse. What scales is the
-minting: each (sitekey, siteurl, egress) gets one minter that keeps a warm widget page open and calls
-`turnstile.reset()` for the next token instead of opening a new context per request. Requests queue on that minter
-(oldest first); under a burst it pre-mints a few tokens, each handed out once and dropped before it expires.
-Same-sitekey minting stays serialised by default — parallel solves on one identity escalate Cloudflare difficulty.
+Hardening against infinite challenge loops (e.g. Cloudflare error 600010):
+- Spinner-aware click gating: probes the rendered widget crop and NEVER clicks while LOADING or SPINNING
+  (eliminates premature clicks during Verifying... that trigger 600010).
+- Non-fatal widget errors are counted per attempt; after _MAX_CONSECUTIVE_WIDGET_ERRORS the attempt aborts
+  immediately instead of calling turnstile.reset() forever.
+- A failed attempt recreates a brand-new browser context (clean storage/cookies) instead of reusing a flagged one.
+- Repeated challenge failures across a session poison the Pro Chromium worker (so the pool cleanly closes & recycles
+  it under the Pro seat lock) and fail waiting callers fast with HTTP 502 instead of hanging until 504.
+- Repeated session failures trip a short exponential cooldown breaker per (sitekey, siteurl, egress), returning
+  HTTP 503 immediately so caller retries cannot lock the browser in a permanent death loop.
 """
 from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import logging
+import random
 import time
 
 from app.core.browser import pool
 from app.core.config import (
+    BROWSER_CLICK_TIMEOUT_SEC,
     BROWSER_QUEUE_TIMEOUT_SEC,
     TURNSTILE_MAX_QUEUE,
     TURNSTILE_MINTERS_PER_KEY,
@@ -29,8 +36,6 @@ from app.core.utils.playwright import bounded
 
 logger = logging.getLogger(__name__)
 
-# The interactive widget shape: an explicit render with a callback-captured token.
-# An implicit/invisible widget mints tokens the target's backend rejects even though siteverify passes.
 _STUB = """<!DOCTYPE html>
 <html lang="en"><head>
 <meta charset="UTF-8"/>
@@ -46,6 +51,8 @@ window.onloadTurnstileCallback = function () {
   window.__wid = turnstile.render('.turnstile', {
     sitekey: '__SITEKEY__',
     size: 'normal',
+    appearance: 'always',
+    execution: 'render',
     callback: function (token) { window.__tok = token; },
     'error-callback': function (code) { window.__err = String(code || 'unknown'); return true; },
     'expired-callback': function () { window.__tok = ''; }
@@ -54,24 +61,51 @@ window.onloadTurnstileCallback = function () {
 </script>
 </head><body><div class="turnstile"></div></body></html>"""
 
-# Read-and-clear, so one token is never handed out twice
 _TAKE_JS = "() => { const t = window.__tok || ''; const e = window.__err || ''; window.__tok = ''; window.__err = ''; return [t, e]; }"
 _RESET_JS = "() => { window.__tok = ''; window.__err = ''; try { turnstile.reset(window.__wid); return true; } catch (e) { return false; } }"
 
-# Tokens live 300s at Cloudflare; never hand out one the caller cannot redeem in time
 _TOKEN_TTL_SEC = 270.0
-# One token attempt before the page is reloaded; three failed attempts in a row fail the queue
-_MINT_ATTEMPT_SEC = 45.0
-_MAX_FAILED_ATTEMPTS = 3
-# How long a minter keeps its warm widget page after the last request (sequential callers reuse it)
+# Generous enough for proxied 10-20s Verifying... spinner + 1 humanized checkbox click + 2s token issue
+_MINT_ATTEMPT_SEC = 38.0
+_MAX_FAILED_ATTEMPTS = 2
+_MAX_CONSECUTIVE_WIDGET_ERRORS = 2
+_MAX_CHALLENGE_FAILURES_PER_SESSION = 2
+_MAX_CONSECUTIVE_SESSION_FAILURES = 2
+_COOLDOWN_BASE_SEC = 15.0
+_COOLDOWN_MAX_SEC = 60.0
+# Cooldown between checkbox clicks when widget stays CHECKBOX_READY; max clicks per attempt
+_CLICK_COOLDOWN_SEC = 5.0
+_MAX_CLICKS_PER_ATTEMPT = 3
+_POST_RESET_DELAY_SEC = 1.5
 _WARM_KEEP_SEC = 60.0
-# A minter gives its browser tab back this often, so the worker can still be recycled under constant demand
 _MINTER_SESSION_SEC = 300.0
-# Demand window that sizes pre-minting
+_SINGLE_SOLVE_CEILING_SEC = 80.0
 _DEMAND_WINDOW_SEC = 60.0
 _MAX_KEYS = 512
+_NAV_TIMEOUT_SEC = 30.0
 
-# Cloudflare widget error codes surfaced through the error-callback, with what they mean for the caller.
+
+class _NoDemand(Exception):
+    """Internal signal that all waiters left while a mint attempt was in progress."""
+
+
+class _ChallengeError(RuntimeError):
+    """Repeated non-fatal Cloudflare widget error (e.g. 600010) within one mint attempt."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(_ERROR_DESCRIPTIONS.get(code, "challenge error"))
+        self.code = code
+
+
+async def _bounded_call(awaitable, worker, action: str, timeout: float | None = None):
+    """Run a Playwright call with a hard timeout; poison the worker if the renderer stops responding."""
+    try:
+        return await (bounded(awaitable) if timeout is None else bounded(awaitable, timeout=timeout))
+    except asyncio.TimeoutError:
+        worker.poisoned = True
+        raise RuntimeError(f"Browser stopped responding during {action}") from None
+
+
 _ERROR_DESCRIPTIONS = {
     "110100": "invalid sitekey",
     "110110": "sitekey not found",
@@ -79,12 +113,15 @@ _ERROR_DESCRIPTIONS = {
     "110600": "challenge timed out",
     "110620": "interaction timed out",
     "200500": "turnstile iframe failed to load",
+    "300010": "challenge execution error",
+    "300030": "challenge verification error",
     "400020": "invalid sitekey",
+    "600000": "generic challenge failure",
+    "600010": "challenge failed (bot check or flagged session)",
 }
 
 
 def _is_fatal(code: str) -> bool:
-    """Configuration errors (bad sitekey, unauthorized domain) never succeed on retry; challenge failures may."""
     return code.startswith(("1101", "1102", "4000"))
 
 
@@ -105,10 +142,9 @@ class _Minter:
         self.waiters: collections.deque[asyncio.Future] = collections.deque()
         self.demand: collections.deque[float] = collections.deque()
         self.tasks: set[asyncio.Task] = set()
-        # Set when a request queues, to wake a minter idling on its warm page
         self.wakeup = asyncio.Event()
-
-    # -- supply and demand -------------------------------------------------------------------------------------
+        self.session_failures = 0
+        self.cooldown_until = 0.0
 
     def _prune(self) -> None:
         now = time.monotonic()
@@ -119,6 +155,25 @@ class _Minter:
         while self.waiters and self.waiters[0].done():
             self.waiters.popleft()
 
+    def _record_session_failure(self, reason: str) -> None:
+        self.session_failures += 1
+        if self.session_failures >= _MAX_CONSECUTIVE_SESSION_FAILURES:
+            exponent = self.session_failures - _MAX_CONSECUTIVE_SESSION_FAILURES
+            delay = min(_COOLDOWN_MAX_SEC, _COOLDOWN_BASE_SEC * (2 ** exponent))
+            self.cooldown_until = time.monotonic() + delay
+            logger.warning(
+                "Turnstile breaker tripped for %s (%s; %d consecutive failed sessions) — cooling down %.0fs",
+                self.sitekey,
+                reason,
+                self.session_failures,
+                delay,
+            )
+
+    def _record_success(self) -> None:
+        if self.session_failures or self.cooldown_until:
+            self.session_failures = 0
+            self.cooldown_until = 0.0
+
     def take(self) -> str | None:
         self._prune()
         return self.tokens.popleft()[0] if self.tokens else None
@@ -127,7 +182,6 @@ class _Minter:
         return sum(1 for f in self.waiters if not f.done())
 
     def prefetch_target(self) -> int:
-        # A lone request mints on demand only; a burst keeps a few tokens ready for the next requests
         return min(TURNSTILE_PREFETCH, max(0, len(self.demand) - 1))
 
     def needs_tokens(self) -> bool:
@@ -135,6 +189,7 @@ class _Minter:
         return self.live_waiters() > 0 or len(self.tokens) < self.prefetch_target()
 
     def deliver(self, token: str) -> None:
+        self._record_success()
         while self.waiters:
             fut = self.waiters.popleft()
             if not fut.done():
@@ -150,9 +205,13 @@ class _Minter:
 
     def idle(self) -> bool:
         self._prune()
+        if time.monotonic() < self.cooldown_until:
+            return False
         return not self.tasks and not self.tokens and not self.live_waiters()
 
     def ensure_minting(self) -> None:
+        if time.monotonic() < self.cooldown_until:
+            return
         wanted = min(TURNSTILE_MINTERS_PER_KEY, max(1, self.live_waiters()))
         while len(self.tasks) < wanted:
             task = asyncio.create_task(self._run())
@@ -163,107 +222,222 @@ class _Minter:
         self.tasks.discard(task)
         if not task.cancelled() and task.exception() is not None:
             self.fail_waiters(task.exception())
-        elif self.live_waiters() and not self.tasks:
-            self.ensure_minting()  # demand arrived while this session was winding down
+        elif self.live_waiters() and not self.tasks and time.monotonic() >= self.cooldown_until:
+            self.ensure_minting()
         if self.idle():
             _minters.pop(_key(self.sitekey, self.siteurl, self.proxy), None)
 
-    # -- minting -----------------------------------------------------------------------------------------------
-
     async def _run(self) -> None:
-        """Hold one browser tab and mint tokens on a warm widget page while anyone needs them."""
-        async with pool.slot(self.proxy, time.monotonic() + BROWSER_QUEUE_TIMEOUT_SEC) as worker:
-            context = await worker.browser.new_context()
+        """Hold one Pro (v159-pro) browser tab and mint tokens while demand exists."""
+        hard_ceiling = _MINTER_SESSION_SEC + _SINGLE_SOLVE_CEILING_SEC
+        async with pool.slot(self.proxy, time.monotonic() + BROWSER_QUEUE_TIMEOUT_SEC, require_pro=True) as worker:
             try:
-                page = await context.new_page()
-                await self._open(page)
-                session_end = time.monotonic() + _MINTER_SESSION_SEC
-                failures = 0
-                used = False  # the widget's token was handed out: reset it before minting the next one
-                while time.monotonic() < session_end:
-                    if not self.needs_tokens():
-                        # Keep the warm page a little while: the next request skips the context, page load and
-                        # widget render and only waits for a reset. Give the tab back early if the pool is queuing
-                        if not await self._wait_for_demand():
-                            break
-                        continue
-                    if used:
-                        await bounded(page.evaluate(_RESET_JS))
-                        used = False
-                    try:
-                        token = await self._mint_one(page, worker)
-                    except TimeoutError:
-                        failures += 1
-                        if failures >= _MAX_FAILED_ATTEMPTS:
-                            raise TimeoutError(f"Turnstile token not obtained after {failures} attempts") from None
-                        await self._open(page)  # a stuck widget: start over on a fresh load
-                        continue
-                    failures = 0
-                    self.deliver(token)
-                    used = True
-            finally:
-                try:
-                    await asyncio.wait_for(context.close(), timeout=5.0)
-                except Exception:
-                    pass
+                await asyncio.wait_for(self._mint_session(worker), timeout=hard_ceiling)
+            except asyncio.TimeoutError:
+                worker.poisoned = True
+                self._record_session_failure("session hard ceiling exceeded")
+                logger.error(
+                    "Turnstile minter for %s exceeded %.0fs hard ceiling; retiring worker",
+                    self.sitekey,
+                    hard_ceiling,
+                )
+                raise TimeoutError("Turnstile minter session timed out") from None
 
-    async def _wait_for_demand(self) -> bool:
-        """True when a new request arrived within _WARM_KEEP_SEC; False when the page should be closed (idle long
-        enough, or browser tabs are needed by queued requests)."""
+    async def _new_widget_page(self, worker):
+        context = await _bounded_call(worker.browser.new_context(), worker, "Turnstile context creation")
+        try:
+            page = await _bounded_call(context.new_page(), worker, "Turnstile page creation")
+            await self._open(page, worker)
+            return context, page
+        except Exception:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(context.close(), timeout=5.0)
+            raise
+
+    async def _close_context(self, context) -> None:
+        if context is None:
+            return
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(context.close(), timeout=5.0)
+
+    async def _mint_session(self, worker) -> None:
+        context, page = await self._new_widget_page(worker)
+        try:
+            session_end = time.monotonic() + _MINTER_SESSION_SEC
+            solve_deadline = time.monotonic() + _SINGLE_SOLVE_CEILING_SEC
+            failures = 0
+            challenge_failures = 0
+            used = False
+            while time.monotonic() < session_end:
+                if not self.needs_tokens():
+                    if not await self._wait_for_demand(worker):
+                        break
+                    solve_deadline = time.monotonic() + _SINGLE_SOLVE_CEILING_SEC
+                    continue
+                if time.monotonic() >= solve_deadline:
+                    worker.poisoned = True
+                    self._record_session_failure("no token within single-solve ceiling")
+                    raise TimeoutError(
+                        f"Turnstile minter for {self.sitekey} made no progress for {_SINGLE_SOLVE_CEILING_SEC:.0f}s"
+                    )
+                if used:
+                    await _bounded_call(page.evaluate(_RESET_JS), worker, "Turnstile widget reset")
+                    used = False
+                    await asyncio.sleep(_POST_RESET_DELAY_SEC)
+                try:
+                    token = await self._mint_one(page, worker)
+                except _NoDemand:
+                    continue
+                except _ChallengeError as exc:
+                    challenge_failures += 1
+                    logger.warning(
+                        "Turnstile challenge failure %s for %s (%d/%d); %s",
+                        exc.code,
+                        self.sitekey,
+                        challenge_failures,
+                        _MAX_CHALLENGE_FAILURES_PER_SESSION,
+                        "recycling Pro worker" if challenge_failures >= _MAX_CHALLENGE_FAILURES_PER_SESSION else "recreating fresh context",
+                    )
+                    if challenge_failures >= _MAX_CHALLENGE_FAILURES_PER_SESSION:
+                        worker.poisoned = True
+                        self._record_session_failure(f"error {exc.code}")
+                        raise _widget_error(exc.code) from None
+                    if not self.needs_tokens():
+                        continue
+                    await self._close_context(context)
+                    context, page = await self._new_widget_page(worker)
+                    continue
+                except TimeoutError:
+                    failures += 1
+                    if failures >= _MAX_FAILED_ATTEMPTS:
+                        worker.poisoned = True
+                        self._record_session_failure("repeated timeouts")
+                        raise TimeoutError(f"Turnstile token not obtained after {failures} attempts") from None
+                    if not self.needs_tokens():
+                        continue
+                    await self._close_context(context)
+                    context, page = await self._new_widget_page(worker)
+                    continue
+                failures = 0
+                challenge_failures = 0
+                solve_deadline = time.monotonic() + _SINGLE_SOLVE_CEILING_SEC
+                self.deliver(token)
+                used = True
+        finally:
+            await self._close_context(context)
+
+    async def _wait_for_demand(self, worker) -> bool:
+        """Yield the Pro tab immediately if another request is queued or the Pro worker is draining for a proxy swap."""
         deadline = time.monotonic() + _WARM_KEEP_SEC
         self.wakeup.clear()
         while time.monotonic() < deadline:
-            if pool.stats()["queued"]:
+            if worker.draining or worker.poisoned or pool.stats()["queued"]:
                 return False
             try:
-                await asyncio.wait_for(self.wakeup.wait(), timeout=min(1.0, max(0.05, deadline - time.monotonic())))
+                await asyncio.wait_for(self.wakeup.wait(), timeout=min(0.2, max(0.05, deadline - time.monotonic())))
                 return True
             except asyncio.TimeoutError:
                 continue
         return False
 
-    async def _open(self, page) -> None:
+    async def _open(self, page, worker) -> None:
         stub_body = _stub_html(self.sitekey)
         target = self.siteurl.rstrip("/")
 
         async def _serve_stub(route):
             await route.fulfill(body=stub_body, status=200, content_type="text/html; charset=utf-8")
 
-        async def _abort(route):
-            await route.abort()
-
         if not getattr(page, "_anti_routed", False):
-            await page.route(lambda u: u.split("#")[0].rstrip("/") == target, _serve_stub)
-            # CF posts solved-challenge telemetry to this endpoint; aborting keeps the stub origin silent
-            await page.route("**/reports/v0/post**", _abort)
+            await _bounded_call(
+                page.route(lambda u: u.split("#")[0].rstrip("/") == target, _serve_stub),
+                worker,
+                "Turnstile route setup",
+            )
             page._anti_routed = True
-        await page.goto(self.siteurl, wait_until="domcontentloaded", timeout=30000)
+        try:
+            await asyncio.wait_for(
+                page.goto(self.siteurl, wait_until="domcontentloaded", timeout=25000),
+                timeout=_NAV_TIMEOUT_SEC,
+            )
+        except asyncio.TimeoutError:
+            worker.poisoned = True
+            raise RuntimeError("Browser stopped responding navigating Turnstile stub") from None
+
+        # Place cursor at a natural starting coordinate on the page (avoid starting at 0,0)
+        with contextlib.suppress(Exception):
+            await _bounded_call(
+                page.mouse.move(random.randint(150, 420), random.randint(140, 360), steps=8),
+                worker,
+                "Turnstile initial mouse move",
+                timeout=5,
+            )
 
     async def _mint_one(self, page, worker) -> str:
         deadline = time.monotonic() + _MINT_ATTEMPT_SEC
         last_click = 0.0
+        clicks = 0
+        widget_errors = 0
+        last_logged_state = ""
+
         while True:
-            try:
-                token, code = await bounded(page.evaluate(_TAKE_JS), timeout=10)
-            except asyncio.TimeoutError:
-                # A 10s page.evaluate stall means the renderer is wedged: retire the process once it drains,
-                # the same rule /fetch applies
-                worker.poisoned = True
-                raise RuntimeError("Browser stopped responding during the Turnstile solve") from None
+            if not self.needs_tokens():
+                raise _NoDemand
+            token, code = await _bounded_call(
+                page.evaluate(_TAKE_JS), worker, "the Turnstile solve", timeout=10
+            )
             if token and len(token) > 10:
                 return token
             if code:
                 if _is_fatal(code):
                     raise _widget_error(code)
-                logger.info("Turnstile widget error %s for %s; resetting", code, self.sitekey)
-                await bounded(page.evaluate(_RESET_JS))
+                widget_errors += 1
+                if widget_errors >= _MAX_CONSECUTIVE_WIDGET_ERRORS:
+                    raise _ChallengeError(code)
+                logger.info(
+                    "Turnstile widget error %s for %s (%d/%d); resetting",
+                    code,
+                    self.sitekey,
+                    widget_errors,
+                    _MAX_CONSECUTIVE_WIDGET_ERRORS,
+                )
+                await _bounded_call(page.evaluate(_RESET_JS), worker, "Turnstile widget reset")
+                await asyncio.sleep(_POST_RESET_DELAY_SEC)
+                last_click = 0.0
+                clicks = 0
+                last_logged_state = ""
+                continue
+
             now = time.monotonic()
-            if now - last_click >= 2.5:
-                if await challenge.click_turnstile_once(page):
-                    last_click = now
+            state, box = await challenge.probe_turnstile_widget(page)
+            if state != last_logged_state:
+                logger.debug("Turnstile widget state for %s: %s", self.sitekey, state)
+                last_logged_state = state
+
+            if state == "CHECKBOX_READY" and box is not None and clicks < _MAX_CLICKS_PER_ATTEMPT and (now - last_click) >= _CLICK_COOLDOWN_SEC:
+                clicked = await _bounded_call(
+                    challenge.human_click_turnstile_box(page, box),
+                    worker,
+                    "Turnstile checkbox click",
+                    timeout=BROWSER_CLICK_TIMEOUT_SEC,
+                )
+                if clicked:
+                    clicks += 1
+                    last_click = time.monotonic()
+            elif state == "UNKNOWN" and clicks == 0 and (now - last_click) >= 12.0:
+                # Fallback only when Pillow classifier is unavailable
+                clicked = await _bounded_call(
+                    challenge.click_turnstile_once(page),
+                    worker,
+                    "Turnstile fallback click",
+                    timeout=BROWSER_CLICK_TIMEOUT_SEC,
+                )
+                if clicked:
+                    clicks += 1
+                    last_click = time.monotonic()
+
             if now >= deadline:
                 raise TimeoutError
-            await asyncio.sleep(0.4)
+            await asyncio.sleep(0.45)
 
 
 _minters: dict[str, _Minter] = {}
@@ -281,8 +455,7 @@ def _evict_idle() -> None:
 
 
 async def solve(sitekey: str, siteurl: str, proxy: str | None = None, timeout: int = 30) -> dict:
-    """Return one fresh, never-shared token: {token, elapsed, pooled}. Raises TimeoutError when none arrives in time,
-    BrowserPoolBusy when the queue for this sitekey is full, RuntimeError on a widget/browser failure."""
+    """Return one fresh, never-shared token: {token, elapsed, pooled}."""
     from app.core.browser import BrowserPoolBusy
 
     started = time.monotonic()
@@ -293,10 +466,16 @@ async def solve(sitekey: str, siteurl: str, proxy: str | None = None, timeout: i
         minter = _minters[key] = _Minter(sitekey, siteurl, proxy)
     minter.demand.append(started)
 
+    cooldown_left = minter.cooldown_until - started
+    if cooldown_left > 0:
+        raise BrowserPoolBusy(
+            f"Turnstile solver cooling down after repeated challenge errors; retry in {max(1, int(cooldown_left))}s"
+        )
+
     token = minter.take()
     if token:
         if minter.needs_tokens():
-            minter.ensure_minting()  # top the pool back up for the rest of the burst
+            minter.ensure_minting()
         return {"token": token, "elapsed": round(time.monotonic() - started, 2), "pooled": True}
 
     if minter.live_waiters() >= TURNSTILE_MAX_QUEUE:
@@ -318,7 +497,7 @@ async def solve(sitekey: str, siteurl: str, proxy: str | None = None, timeout: i
 
 
 def stats() -> dict[str, int]:
-    """Minter counts for /health (no sitekeys: the endpoint is unauthenticated)."""
+    now = time.monotonic()
     for m in _minters.values():
         m._prune()
     return {
@@ -326,4 +505,5 @@ def stats() -> dict[str, int]:
         "minting": sum(len(m.tasks) for m in _minters.values()),
         "pooled_tokens": sum(len(m.tokens) for m in _minters.values()),
         "queued": sum(m.live_waiters() for m in _minters.values()),
+        "cooling_down": sum(1 for m in _minters.values() if now < m.cooldown_until),
     }

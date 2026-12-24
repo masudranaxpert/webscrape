@@ -3,7 +3,9 @@ uvicorn[standard]>=0.30.0
 httpcloak==1.7.3
 selectolax>=0.3.21
 python-dotenv>=1.0.1
-cloakbrowser[geoip]==0.6.3
+cloakbrowser[geoip]==0.8.1
+playwright==1.64.0
+pillow>=10.0.0
 tldextract>=5.1.0
 filetype>=1.2
 aiohttp>=3.10

@@ -9,7 +9,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 USER root
 
-# Base packages with tini for zombie process reaping
+# Base packages with tini for zombie process reaping and fontconfig for Windows fonts
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-pip \
     python3-venv \
@@ -20,6 +20,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     xdotool \
     openbox \
     tini \
+    fontconfig \
     fonts-liberation \
     fonts-noto-color-emoji \
     fonts-ipafont-gothic \
@@ -53,12 +54,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 RUN (useradd -m -s /bin/bash ubuntu || true) && \
-    mkdir -p /app /home/ubuntu/.cloakbrowser /tmp/.X11-unix && \
+    mkdir -p /app /home/ubuntu/.cloakbrowser /home/ubuntu/.local/share/fonts /tmp/.X11-unix && \
     chmod 1777 /tmp/.X11-unix && \
-    chown -R ubuntu:ubuntu /app /home/ubuntu/.cloakbrowser
+    chown -R ubuntu:ubuntu /app /home/ubuntu/.cloakbrowser /home/ubuntu/.local
 
 # 1. Install dependencies first (layer-cached across code changes)
-# --chmod beats restrictive modes the workspace upload may carry; the file must be readable by USER ubuntu below
 COPY --chmod=0644 requirements.txt .
 
 USER ubuntu
@@ -69,21 +69,14 @@ ENV PATH="/app/venv/bin:$PATH"
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt
 
-# Pre-download cloakbrowser chromium binary into ubuntu user cache
-RUN python3 -c "import cloakbrowser; print(cloakbrowser.ensure_binary())"
-
 # Bake the GeoLite2 database (~70 MB) used to match timezone/locale/WebRTC to the egress IP, so the first proxied
-# launch does not stall on a download; non-fatal because CloakBrowser retries the download at runtime
+# launch does not stall on a download; non-fatal because CloakBrowser retries the download at runtime.
+# CloakBrowser Pro (v159) + cached v146 overflow binaries live in the persistent cloak-cache volume and are
+# ensured/updated at runtime by app/core/binaries.py.
 RUN python3 -c "from cloakbrowser.geoip import _ensure_geoip_db; print('GeoIP DB:', _ensure_geoip_db())" || \
     echo "GeoIP DB pre-download failed; will download on first use"
 
 USER root
-# Symlink cloakbrowser binary to standard system paths
-RUN CHROME_PATH=$(/app/venv/bin/python3 -c "import cloakbrowser; print(cloakbrowser.ensure_binary())") && \
-    ln -sf "$CHROME_PATH" /usr/bin/google-chrome && \
-    ln -sf "$CHROME_PATH" /usr/bin/google-chrome-stable && \
-    chmod 755 "$CHROME_PATH" && \
-    chmod -R 755 /home/ubuntu/.cloakbrowser
 
 # 2. Copy application files (changes frequently without invalidating dependencies)
 COPY . .
