@@ -107,18 +107,17 @@ workflow-এ `${{ secrets.CLOAK_LICENSE_KEY }}` → `ensureBinary` →
 
 ---
 
-## ৬. Tools (`.probe/` → `tools/`)
+## ৬. Tools
 
 | File | কাজ |
 |---|---|
-| `download_binary.js` | ensureBinary → BINARY_DIR (workflow-এর download step) |
-| `turnstile_test.js` | Cloudflare Turnstile solve test (chromedriver W3C) |
-| `cloak_check.js` | Fingerprint (ipinfo) + torrentbd + cinefreak check |
-| `cinefreak_dl7.js` | CineFreak → CineCloud → Turnstile → download button extract (final working) |
-| `license_trap.js` | Fake license API (127.0.0.1:8765) — debug/RE-এর জন্য |
+| `tools/download_binary.js` | ensureBinary → BINARY_DIR (workflow-এর download step) |
 
-**সব chromedriver W3C REST驱动** (`127.0.0.1:9515`), binary =
-`extracted/chrome.exe`, fresh `--user-data-dir` per run।
+> **Probe/verification scripts** (`turnstile_test.js`, `cloak_check.js`,
+> `cinefreak_dl7.js`, `license_trap.js`) RE-development-এ ব্যবহৃত হয়েছিল —
+> lokal `D:/Project/Habib/cloakbrowser-bin/.probe/`-এ আছে; এই branch-এ শুধু
+> patch-এর জন্য দরকারি ফাইলই রাখা হয়েছে। ওগুলো chromedriver W3C REST驱动
+> (`127.0.0.1:9515`), binary = `extracted/chrome.exe`, fresh `--user-data-dir` per run।
 
 ---
 
