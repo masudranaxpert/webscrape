@@ -1,8 +1,7 @@
 name: Patch CloakBrowser
 
-# Push to this branch (or run manually) → download the latest CloakBrowser
-# stealth binary (license-validated) → extract → license-remove → package →
-# publish the patched browser as a release asset.
+# Push to this branch (or run manually) -> download the latest CloakBrowser
+# stealth binaries (Windows + Linux) -> license-remove -> package -> publish release.
 on:
   push:
     branches: [cloakbrowser-patch]
@@ -16,7 +15,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  patch:
+  patch-windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -28,7 +27,7 @@ jobs:
       - name: Install cloakbrowser package
         run: npm install cloakbrowser
 
-      - name: Download + extract stealth binary (license-validated)
+      - name: Download + extract Windows stealth binary
         shell: pwsh
         env:
           CLOAK_LICENSE_KEY: ${{ secrets.CLOAK_LICENSE_KEY }}
@@ -42,24 +41,75 @@ jobs:
           New-Item -ItemType Directory -Force -Path extracted | Out-Null
           Copy-Item -Recurse -Force "$dir\*" extracted/
 
-      - name: Patch (license removal)
+      - name: Patch Windows binary (license removal)
         run: py -3 repatch.py extracted --no-backup
 
-      - name: Package patched browser
+      - name: Package Windows patched browser
         shell: pwsh
         run: |
           cd extracted
           7z a -mx=9 ..\cloakbrowser-patched.7z *
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-patched
+          path: cloakbrowser-patched.7z
+
+  patch-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install cloakbrowser package
+        run: npm install cloakbrowser
+
+      - name: Download + extract Linux stealth binary
+        env:
+          CLOAK_LICENSE_KEY: ${{ secrets.CLOAK_LICENSE_KEY }}
+        run: |
+          OUT=$(node tools/download_binary.mjs)
+          echo "$OUT"
+          DIR=$(echo "$OUT" | grep "BINARY_DIR=" | tail -n 1 | cut -d= -f2-)
+          if [ -z "$DIR" ]; then echo "BINARY_DIR not found"; exit 1; fi
+          echo "Binary dir: $DIR"
+          mkdir -p extracted
+          cp -a "$DIR"/. extracted/
+
+      - name: Patch Linux binary (license removal)
+        run: python3 repatch_linux.py extracted/chrome
+
+      - name: Package Linux patched browser
+        run: tar -czf cloakbrowser-patched-linux-x64.tar.gz -C extracted .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-patched
+          path: cloakbrowser-patched-linux-x64.tar.gz
+
+  release:
+    needs: [patch-windows, patch-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
-          files: cloakbrowser-patched.7z
+          files: |
+            artifacts/cloakbrowser-patched.7z
+            artifacts/cloakbrowser-patched-linux-x64.tar.gz
           tag_name: patched-${{ github.run_number }}
           name: Patched CloakBrowser (build ${{ github.run_number }})
           body: |
-            License-free patched CloakBrowser (stealth Chromium).
+            License-free patched CloakBrowser (stealth Chromium) for **Windows x64** and **Linux x64**.
 
-            - Downloaded via the `cloakbrowser` package (license-validated, signed CDN)
-            - License removed by `repatch.py` (signature-based: terminate guard + BlockUntil ret + 3 NOPs)
-            - Unleashed: window opens, unlimited sessions, zero server round-trips
+            - **Windows (`cloakbrowser-patched.7z`)**: patched by `repatch.py` (terminate guard + BlockUntil ret + 3 NOPs)
+            - **Linux (`cloakbrowser-patched-linux-x64.tar.gz`)**: patched by `repatch_linux.py` (`LicenseRuntime::Start` ret + `BlockUntil` ret)
+            - Unleashed: unlimited sessions, zero license server round-trips
