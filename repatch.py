@@ -57,14 +57,16 @@ DEFAULT_KEY = "cb_cf0d747fb8e741658cde7d41021ece12"
 #   cmpb $0x1,0x122(%rcx) ; jne ret_path
 #   cmpb $0x0,0x123(%rsi) ; jne ret_path
 GUARD1 = bytes.fromhex("80B9E000000000")
-MOV_RSI = bytes.fromhex("4889F7")
-GUARD2 = bytes.fromhex("80B92201000000")
-GUARD3 = bytes.fromhex("80BE2301000000")
+MOV_RSI = bytes.fromhex("4889CE")          # mov %rcx,%rsi
+GUARD2 = bytes.fromhex("80B92201000001")   # cmpb $1,0x122(%rcx)
+GUARD3 = bytes.fromhex("80BE2301000000")   # cmpb $0,0x123(%rsi)
 
 # Function prologue immediately preceding the guard:
 #   push r15; push r14; push r12; push rsi; push rdi; push rbx;
 #   sub $0xf8,%rsp
-PROLOGUE = bytes.fromhex("41574156415456574881ECF8000000")
+PROLOGUE = bytes.fromhex("4157415641545657534881ECF8000000")
+# after Patch B (byte0 41 -> C3) the prologue reads C3 57 41 56 41 54 56 57 53 ...
+PROLOGUE_PATCHED = bytes.fromhex("C357415641545657534881ECF8000000")
 
 # Terminate trampoline, original (25 bytes):
 #   56                push %rsi
@@ -132,7 +134,7 @@ def find_blockuntil(buf, ts, te):
                 # triple matched — back up to the function prologue
                 for back in range(0x10, 0x80):
                     off = g - back
-                    if buf[off:off + 15] == PROLOGUE:
+                    if buf[off:off + 16] in (PROLOGUE, PROLOGUE_PATCHED):
                         return g, off
                 break
     return None, None

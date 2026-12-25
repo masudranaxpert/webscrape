@@ -15,11 +15,13 @@ const DEFAULT_KEY = "cb_cf0d747fb8e741658cde7d41021ece12";
 
 // BlockUntil fast-path guard (LicenseRuntime 0xE0 / 0x122 / 0x123)
 const GUARD1 = Buffer.from("80B9E000000000", "hex"); // cmpb $0x0,0xe0(%rcx)
-const MOV_RSI = Buffer.from("4889F7", "hex");        // mov %rcx,%rsi
-const GUARD2 = Buffer.from("80B92201000000", "hex"); // cmpb $0x1,0x122(%rcx)
+const MOV_RSI = Buffer.from("4889CE", "hex");        // mov %rcx,%rsi
+const GUARD2 = Buffer.from("80B92201000001", "hex"); // cmpb $0x1,0x122(%rcx)
 const GUARD3 = Buffer.from("80BE2301000000", "hex"); // cmpb $0x0,0x123(%rsi)
 // push r15/r14/r12/rsi/rdi/rbx; sub $0xf8,%rsp
-const PROLOGUE = Buffer.from("41574156415456574881ECF8000000", "hex");
+const PROLOGUE = Buffer.from("4157415641545657534881ECF8000000", "hex");
+// after Patch B (byte0 41 -> C3): C3 57 41 56 41 54 56 57 53 ...
+const PROLOGUE_PATCHED = Buffer.from("C357415641545657534881ECF8000000", "hex");
 // terminate trampoline
 const TERM_HEAD = Buffer.from("564883EC2089CEFF15", "hex");
 const TERM_MID = Buffer.from("4889C189F2FF", "hex");
@@ -62,7 +64,8 @@ function findBlockuntil(buf, ts, te) {
         if (f < 0 || f - m >= 16) continue;
         for (let back = 0x10; back < 0x80; back++) {
           const off = g - back;
-          if (buf.compare(PROLOGUE, 0, 15, off, off + 15) === 0) return [g, off];
+          if (buf.compare(PROLOGUE, 0, 16, off, off + 16) === 0 ||
+              buf.compare(PROLOGUE_PATCHED, 0, 16, off, off + 16) === 0) return [g, off];
         }
         break;
       }
