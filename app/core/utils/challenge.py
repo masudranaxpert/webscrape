@@ -148,12 +148,12 @@ async def human_click_turnstile_box(page: Any, box: dict[str, float]) -> bool:
     approach_y = max(10.0, cy + random.uniform(-25.0, 25.0))
 
     logger.info("Turnstile checkbox READY: humanized click at (%.1f, %.1f)", cx, cy)
-    await page.mouse.move(approach_x, approach_y, steps=random.randint(8, 12))
-    await asyncio.sleep(random.uniform(0.12, 0.25))
-    await page.mouse.move(cx, cy, steps=random.randint(10, 14))
-    await asyncio.sleep(random.uniform(0.08, 0.16))
+    await page.mouse.move(approach_x, approach_y, steps=random.randint(3, 5))
+    await asyncio.sleep(random.uniform(0.05, 0.10))
+    await page.mouse.move(cx, cy, steps=random.randint(4, 6))
+    await asyncio.sleep(random.uniform(0.04, 0.08))
     await page.mouse.click(cx, cy)
-    await asyncio.sleep(0.5)
+    await asyncio.sleep(0.2)
     return True
 
 

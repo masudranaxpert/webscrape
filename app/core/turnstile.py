@@ -76,7 +76,7 @@ _COOLDOWN_MAX_SEC = 60.0
 # Cooldown between checkbox clicks when widget stays CHECKBOX_READY; max clicks per attempt
 _CLICK_COOLDOWN_SEC = 5.0
 _MAX_CLICKS_PER_ATTEMPT = 3
-_POST_RESET_DELAY_SEC = 1.5
+_POST_RESET_DELAY_SEC = 0.5
 _WARM_KEEP_SEC = 60.0
 _MINTER_SESSION_SEC = 300.0
 _SINGLE_SOLVE_CEILING_SEC = 80.0
@@ -437,7 +437,7 @@ class _Minter:
 
             if now >= deadline:
                 raise TimeoutError
-            await asyncio.sleep(0.45)
+            await asyncio.sleep(0.25)
 
 
 _minters: dict[str, _Minter] = {}
