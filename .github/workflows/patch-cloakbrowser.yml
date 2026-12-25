@@ -36,7 +36,7 @@ jobs:
           Copy-Item -Recurse -Force "$dir\*" extracted/
 
       - name: Patch (license removal)
-        run: py -3 repatch.py --dir extracted
+        run: py -3 repatch.py extracted
 
       - name: Package patched browser
         shell: pwsh
