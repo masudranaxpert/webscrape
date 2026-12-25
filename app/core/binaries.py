@@ -40,6 +40,52 @@ def _in_use() -> set[Path]:
     return dirs
 
 
+PATCHED_V159_URL = os.getenv(
+    "CLOAKBROWSER_PATCHED_URL",
+    "https://github.com/masudranaxpert/webscrape/releases/latest/download/cloakbrowser-patched-linux-x64.tar.gz",
+).strip()
+
+
+def get_patched_v159_binary_path() -> str | None:
+    """Locate the license-free patched v159 Chromium binary in ~/.cloakbrowser."""
+    override = os.getenv("CLOAKBROWSER_PATCHED_BINARY_PATH", "").strip()
+    if override and Path(override).is_file():
+        return override
+    try:
+        from cloakbrowser.config import get_cache_dir
+        cache_dir = get_cache_dir()
+    except Exception:
+        cache_dir = Path.home() / ".cloakbrowser"
+    exe = cache_dir / "chromium-159-patched" / "chrome"
+    return str(exe) if exe.is_file() else None
+
+
+def _ensure_patched_v159(cache_dir: Path) -> str:
+    """Download and extract the license-free patched v159 Linux binary if missing."""
+    target_dir = cache_dir / "chromium-159-patched"
+    exe = target_dir / "chrome"
+    if exe.is_file():
+        return str(exe)
+    if not PATCHED_V159_URL:
+        return "disabled"
+    import tarfile
+    import tempfile
+    import urllib.request
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+    try:
+        urllib.request.urlretrieve(PATCHED_V159_URL, tmp_path)
+        with tarfile.open(tmp_path, "r:gz") as tf:
+            tf.extractall(target_dir)
+        if exe.is_file():
+            exe.chmod(0o755)
+        return str(exe)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
 def get_v146_binary_path() -> str | None:
     """Locate a cached legacy keyless v146 Chromium binary in ~/.cloakbrowser for non-Turnstile overflow."""
     override = os.getenv("CLOAKBROWSER_V146_BINARY_PATH", "").strip()
@@ -91,7 +137,13 @@ def _prepare_sync() -> dict:
     else:
         report["pro"] = "no license key"
 
-    # 2. Check cached keyless v146 build (preserved for non-Turnstile overflow)
+    # 2. Ensure license-free patched v159 build is present (unlimited concurrent sessions)
+    try:
+        report["patched_v159"] = _ensure_patched_v159(cache_dir)
+    except Exception as err:
+        report["patched_v159_error"] = str(err)[:200]
+
+    # 3. Check cached keyless v146 build (preserved for non-Turnstile overflow)
     v146_exe = get_v146_binary_path()
     report["v146_overflow"] = v146_exe or "not cached"
 
@@ -106,12 +158,16 @@ def _prepare_sync() -> dict:
     if v146_exe:
         keep.add(Path(v146_exe).parent)
 
+    patched_exe = get_patched_v159_binary_path()
+    if patched_exe:
+        keep.add(Path(patched_exe).parent)
+
     removed: list[str] = []
     if cache_dir.is_dir():
         for build in cache_dir.glob("chromium-*"):
             if build.is_dir() and build not in keep:
-                # Never prune v146 keyless fallback builds
-                if build.name.startswith("chromium-146") and not build.name.endswith("-pro"):
+                # Never prune v146 keyless fallback or patched v159 builds
+                if build.name == "chromium-159-patched" or (build.name.startswith("chromium-146") and not build.name.endswith("-pro")):
                     continue
                 shutil.rmtree(build, ignore_errors=True)
                 removed.append(build.name)

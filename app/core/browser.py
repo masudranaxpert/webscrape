@@ -17,7 +17,7 @@ from urllib.parse import unquote, urlsplit
 import cloakbrowser as cb
 from cloakbrowser.geoip import resolve_proxy_exit_ip
 
-from app.core.binaries import get_v146_binary_path
+from app.core.binaries import get_patched_v159_binary_path, get_v146_binary_path
 from app.core.config import (
     BROWSER_CALL_TIMEOUT_SEC,
     BROWSER_CLICK_TIMEOUT_SEC,
@@ -359,6 +359,58 @@ class BrowserPool:
             if killed:
                 logger.info("Cleaned up %d wedged Chromium/driver process(es) for pid=%s", killed, pid)
 
+    async def _launch_patched_v159(self, proxy: str | None, timezone: str | None, locale: str | None, exit_ip: str | None) -> Any:
+        """Launch the license-free patched v159 binary directly via Playwright (unlimited concurrent sessions)."""
+        patched_exe = get_patched_v159_binary_path()
+        if not patched_exe:
+            raise RuntimeError("Patched v159 Chromium binary not yet cached")
+
+        from playwright.async_api import async_playwright
+
+        args = list(cb.config.get_default_stealth_args()) + self._launch_args(proxied=bool(proxy))
+        if timezone:
+            args.append(f"--fingerprint-timezone={timezone}")
+        if locale:
+            args.extend([f"--lang={locale}", f"--fingerprint-locale={locale}"])
+        if exit_ip:
+            args.append(f"--fingerprint-webrtc-ip={exit_ip}")
+
+        launch_opts: dict[str, Any] = {
+            "executable_path": patched_exe,
+            "headless": self._headless,
+            "args": args,
+        }
+        p_dict = _playwright_proxy_dict(proxy)
+        if p_dict:
+            launch_opts["proxy"] = p_dict
+
+        pw = await async_playwright().start()
+        try:
+            browser = await pw.chromium.launch(**launch_opts)
+        except Exception:
+            with contextlib.suppress(Exception):
+                await pw.stop()
+            raise
+
+        orig_close = browser.close
+
+        async def _close_with_cleanup(*, reason: str | None = None) -> None:
+            try:
+                if reason is None:
+                    await orig_close()
+                else:
+                    await orig_close(reason=reason)
+            finally:
+                await pw.stop()
+
+        browser.close = _close_with_cleanup
+
+        with contextlib.suppress(Exception):
+            from cloakbrowser.browser import humanize_browser_async
+            humanize_browser_async(browser, "careful", None)
+
+        return browser
+
     async def _launch_v146(self, proxy: str | None, timezone: str | None, locale: str | None, exit_ip: str | None) -> Any:
         """Launch cached legacy keyless v146 binary directly via Playwright (consumes 0 Pro seats)."""
         v146_exe = get_v146_binary_path()
@@ -443,6 +495,11 @@ class BrowserPool:
             if require_pro:
                 raise BrowserPoolBusy("CloakBrowser Pro license seat temporarily in cooldown; retry shortly")
             return await self._launch_keyless(launch_kwargs, proxy=proxy, timezone=timezone, locale=locale, exit_ip=exit_ip), False
+
+        # Prefer license-free patched v159 binary when available in production (unlimited sessions, zero seat limit)
+        if cb.launch_async is _REAL_CB_LAUNCH_ASYNC and get_patched_v159_binary_path():
+            async with self._launch_lock:
+                return await self._launch_patched_v159(proxy, timezone, locale, exit_ip), True
 
         last_err: Exception | None = None
         for attempt in range(_SEAT_RETRIES + 1):
