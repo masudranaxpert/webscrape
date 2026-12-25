@@ -40,7 +40,7 @@ jobs:
 
       - name: Package patched browser
         shell: pwsh
-        run: 7z a -tt7z -mx=9 cloakbrowser-patched.7z extracted/*
+        run: 7z a -mx=9 cloakbrowser-patched.7z extracted/*
 
       - name: Release
         uses: softprops/action-gh-release@v2
