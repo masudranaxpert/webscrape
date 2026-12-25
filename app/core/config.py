@@ -28,7 +28,7 @@ BROWSER_MAX_LIFETIME_SEC: int = int(os.getenv("BROWSER_MAX_LIFETIME_SEC", "300")
 # (WARP when set, else direct) is never closed and is kept launched in the background
 BROWSER_IDLE_SHUTDOWN_SEC: float = float(os.getenv("BROWSER_IDLE_SHUTDOWN_SEC", "600"))
 # Recycle oldest browser when total Chromium RSS exceeds this cap (MB; 0 = disabled)
-BROWSER_MAX_RSS_MB: int = int(os.getenv("BROWSER_MAX_RSS_MB", "1536"))
+BROWSER_MAX_RSS_MB: int = int(os.getenv("BROWSER_MAX_RSS_MB", "1800"))
 
 # Max proxy browsers (requests with a proxy URL) at once; the default (WARP) and direct browsers are not counted.
 # 0 = proxy browsers off (409)

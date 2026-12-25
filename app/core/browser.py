@@ -239,16 +239,38 @@ def _chromium_rss_mb() -> float:
     return total_kb / 1024.0
 
 
+def _active_profile_dirs() -> set[str]:
+    """Return all --user-data-dir paths currently held by live Chromium processes on Linux."""
+    proc_root = Path("/proc")
+    dirs: set[str] = set()
+    if os.name == "nt" or not proc_root.exists():
+        return dirs
+    for entry in proc_root.glob("[0-9]*"):
+        try:
+            raw = (entry / "cmdline").read_bytes()
+            if b"user-data-dir=" not in raw:
+                continue
+            for arg in raw.split(b"\0"):
+                if arg.startswith(b"--user-data-dir="):
+                    dirs.add(arg.split(b"=", 1)[1].decode(errors="replace"))
+        except Exception:
+            continue
+    return dirs
+
+
 def _cleanup_stale_tmp_profiles(max_age_sec: float = 600.0) -> int:
-    """Remove orphaned /tmp/playwright_chromiumdev_profile-* dirs older than max_age_sec."""
+    """Remove orphaned /tmp/playwright_chromiumdev_profile-* dirs older than max_age_sec (never live ones)."""
     import shutil
     tmp_root = Path("/tmp")
     if os.name == "nt" or not tmp_root.is_dir():
         return 0
+    in_use = _active_profile_dirs()
     now = time.time()
     removed = 0
     for d in tmp_root.glob("playwright_chromiumdev_profile-*"):
         try:
+            if str(d) in in_use:
+                continue
             if d.is_dir() and (now - d.stat().st_mtime) >= max_age_sec:
                 shutil.rmtree(d, ignore_errors=True)
                 removed += 1
@@ -327,11 +349,16 @@ class BrowserPool:
         )
 
     def stats(self) -> dict[str, int]:
+        stray_contexts = 0
+        for w in self._workers.values():
+            with contextlib.suppress(Exception):
+                stray_contexts += len(w.browser.contexts)
         return {
             "browsers": len(self._workers),
             "max_browsers": self._max_browsers,
             "proxy_queue_bytes": self._proxy_queue_bytes,
             "active_tabs": sum(w.active for w in self._workers.values()),
+            "open_contexts": stray_contexts,
             "max_tabs": self._max_tabs,
             "queued": sum(self._waiting.values()),
             "licensed_browsers": sum(1 for w in self._workers.values() if w.licensed),
@@ -382,12 +409,14 @@ class BrowserPool:
         return args
 
     async def _close_browser_safely(self, browser: Any, driver_pid: int | None = None) -> None:
-        """Close a browser cleanly (so Pro frees its seat immediately); force-kill its tree only if wedged."""
+        """Close a browser cleanly and measure close duration; force-kill its tree only if wedged."""
         if browser is None:
             return
+        t0 = time.monotonic()
         pid = driver_pid or _get_driver_pid(browser)
         try:
             await asyncio.wait_for(browser.close(), timeout=_CLOSE_GRACE_SEC)
+            logger.info("Browser closed cleanly in %dms (pid=%s)", int((time.monotonic() - t0) * 1000), pid)
             return
         except Exception as err:
             logger.warning("Browser close did not finish within %.0fs (%s); terminating process tree", _CLOSE_GRACE_SEC, type(err).__name__)
@@ -396,7 +425,7 @@ class BrowserPool:
         if pid:
             killed = await asyncio.to_thread(_kill_pid_tree, pid)
             if killed:
-                logger.info("Cleaned up %d wedged Chromium/driver process(es) for pid=%s", killed, pid)
+                logger.info("Cleaned up %d wedged Chromium/driver process(es) for pid=%s in %dms", killed, pid, int((time.monotonic() - t0) * 1000))
 
     async def _launch_patched_v159(self, proxy: str | None, timezone: str | None, locale: str | None, exit_ip: str | None) -> Any:
         """Launch the license-free patched v159 binary directly via Playwright (unlimited concurrent sessions)."""
@@ -504,10 +533,14 @@ class BrowserPool:
 
     async def _launch_keyless(self, launch_kwargs: dict[str, Any], proxy: str | None = None,
                               timezone: str | None = None, locale: str | None = None, exit_ip: str | None = None) -> Any:
-        """Launch keyless v146 directly via Playwright in production; preserve cb.launch_async when mocked in tests."""
-        if cb.launch_async is _REAL_CB_LAUNCH_ASYNC and get_v146_binary_path():
-            async with self._launch_lock:
-                return await self._launch_v146(proxy, timezone, locale, exit_ip)
+        """Prefer license-free patched v159 for overflow/extra-proxy browsers; fall back to v146 or mocked cb.launch_async."""
+        if cb.launch_async is _REAL_CB_LAUNCH_ASYNC:
+            if get_patched_v159_binary_path():
+                async with self._launch_lock:
+                    return await self._launch_patched_v159(proxy, timezone, locale, exit_ip)
+            if get_v146_binary_path():
+                async with self._launch_lock:
+                    return await self._launch_v146(proxy, timezone, locale, exit_ip)
 
         fallback_kwargs = dict(launch_kwargs)
         fallback_kwargs["license_key"] = None
@@ -609,6 +642,7 @@ class BrowserPool:
                         raise RuntimeError(f"Proxy {mask_proxy(proxy)} unreachable: could not resolve exit IP") from err
                     launch_kwargs["args"].append(f"--fingerprint-webrtc-ip={exit_ip}")
 
+        t_launch = time.monotonic()
         browser, licensed = await self._launch_browser(
             launch_kwargs,
             use_license=use_license,
@@ -621,9 +655,10 @@ class BrowserPool:
         now = time.monotonic()
         driver_pid = _get_driver_pid(browser)
         logger.info(
-            "Launched %s browser worker for %s (slot=%s, pid=%s)",
-            "Pro v159" if licensed else "overflow v146",
+            "Launched %s browser worker for %s in %dms (slot=%s, pid=%s)",
+            "Pro v159" if licensed else "overflow v159/v146",
             mask_proxy(proxy),
+            int((now - t_launch) * 1000),
             key,
             driver_pid,
         )
@@ -988,6 +1023,18 @@ class BrowserPool:
         for w in pro_to_close:
             async with self._pro_seat_lock:
                 await self._close_browser_safely(w.browser, w.driver_pid)
+
+        # Sweep any leaked Playwright contexts on idle workers so phantom tabs can never accumulate
+        async with self._cond:
+            idle_workers = [w for w in self._workers.values() if w.active == 0 and not w.poisoned]
+        for w in idle_workers:
+            with contextlib.suppress(Exception):
+                ctxs = list(w.browser.contexts)
+                if ctxs:
+                    logger.warning("Sweeping %d leaked context(s) on idle worker %s", len(ctxs), mask_proxy(w.proxy))
+                    for c in ctxs:
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(c.close(), timeout=3.0)
 
         if not in_flight:
             reaped = await asyncio.to_thread(_reap_orphan_chromium, active_pids)

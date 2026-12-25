@@ -280,12 +280,14 @@ class _Minter:
                     raise TimeoutError(
                         f"Turnstile minter for {self.sitekey} made no progress for {_SINGLE_SOLVE_CEILING_SEC:.0f}s"
                     )
+                was_reset = False
                 if used:
                     await _bounded_call(page.evaluate(_RESET_JS), worker, "Turnstile widget reset")
                     used = False
+                    was_reset = True
                     await asyncio.sleep(_POST_RESET_DELAY_SEC)
                 try:
-                    token = await self._mint_one(page, worker)
+                    token = await self._mint_one(page, worker, is_reset=was_reset)
                 except _NoDemand:
                     continue
                 except _ChallengeError as exc:
@@ -372,10 +374,16 @@ class _Minter:
                 timeout=5,
             )
 
-    async def _mint_one(self, page, worker) -> str:
-        deadline = time.monotonic() + _MINT_ATTEMPT_SEC
+    async def _mint_one(self, page, worker, is_reset: bool = False) -> str:
+        t_start = time.monotonic()
+        deadline = t_start + _MINT_ATTEMPT_SEC
+        # Give Chrome 100% CPU for Cloudflare's Verifying... JS VM during initial load (no screenshot spam)
+        first_probe_at = t_start + (1.8 if is_reset else 3.0)
+        last_probe = 0.0
         last_click = 0.0
+        first_click_at = 0.0
         clicks = 0
+        screenshots = 0
         widget_errors = 0
         last_logged_state = ""
 
@@ -386,6 +394,13 @@ class _Minter:
                 page.evaluate(_TAKE_JS), worker, "the Turnstile solve", timeout=10
             )
             if token and len(token) > 10:
+                total_ms = int((time.monotonic() - t_start) * 1000)
+                post_click_ms = int((time.monotonic() - first_click_at) * 1000) if first_click_at else 0
+                verify_ms = int((first_click_at - t_start) * 1000) if first_click_at else total_ms
+                logger.info(
+                    "Turnstile SOLVED for %s | total=%dms | verify=%dms | post_click=%dms | clicks=%d | probes=%d",
+                    self.sitekey, total_ms, verify_ms, post_click_ms, clicks, screenshots,
+                )
                 return token
             if code:
                 if _is_fatal(code):
@@ -402,42 +417,53 @@ class _Minter:
                 )
                 await _bounded_call(page.evaluate(_RESET_JS), worker, "Turnstile widget reset")
                 await asyncio.sleep(_POST_RESET_DELAY_SEC)
+                t_start = time.monotonic()
+                first_probe_at = t_start + 1.8
+                last_probe = 0.0
                 last_click = 0.0
+                first_click_at = 0.0
                 clicks = 0
                 last_logged_state = ""
                 continue
 
             now = time.monotonic()
-            state, box = await challenge.probe_turnstile_widget(page)
-            if state != last_logged_state:
-                logger.debug("Turnstile widget state for %s: %s", self.sitekey, state)
-                last_logged_state = state
+            # Only take widget screenshot every 0.6s after initial Verifying... window (cuts compositor CPU by >60%)
+            if now >= first_probe_at and (now - last_probe) >= 0.6:
+                last_probe = now
+                screenshots += 1
+                state, box = await challenge.probe_turnstile_widget(page)
+                if state != last_logged_state:
+                    logger.debug("Turnstile widget state for %s: %s", self.sitekey, state)
+                    last_logged_state = state
 
-            if state == "CHECKBOX_READY" and box is not None and clicks < _MAX_CLICKS_PER_ATTEMPT and (now - last_click) >= _CLICK_COOLDOWN_SEC:
-                clicked = await _bounded_call(
-                    challenge.human_click_turnstile_box(page, box),
-                    worker,
-                    "Turnstile checkbox click",
-                    timeout=BROWSER_CLICK_TIMEOUT_SEC,
-                )
-                if clicked:
-                    clicks += 1
-                    last_click = time.monotonic()
-            elif state == "UNKNOWN" and clicks == 0 and (now - last_click) >= 12.0:
-                # Fallback only when Pillow classifier is unavailable
-                clicked = await _bounded_call(
-                    challenge.click_turnstile_once(page),
-                    worker,
-                    "Turnstile fallback click",
-                    timeout=BROWSER_CLICK_TIMEOUT_SEC,
-                )
-                if clicked:
-                    clicks += 1
-                    last_click = time.monotonic()
+                if state == "CHECKBOX_READY" and box is not None and clicks < _MAX_CLICKS_PER_ATTEMPT and (now - last_click) >= _CLICK_COOLDOWN_SEC:
+                    clicked = await _bounded_call(
+                        challenge.human_click_turnstile_box(page, box),
+                        worker,
+                        "Turnstile checkbox click",
+                        timeout=BROWSER_CLICK_TIMEOUT_SEC,
+                    )
+                    if clicked:
+                        clicks += 1
+                        last_click = time.monotonic()
+                        if not first_click_at:
+                            first_click_at = last_click
+                elif state == "UNKNOWN" and clicks == 0 and (now - t_start) >= 12.0:
+                    clicked = await _bounded_call(
+                        challenge.click_turnstile_once(page),
+                        worker,
+                        "Turnstile fallback click",
+                        timeout=BROWSER_CLICK_TIMEOUT_SEC,
+                    )
+                    if clicked:
+                        clicks += 1
+                        last_click = time.monotonic()
+                        if not first_click_at:
+                            first_click_at = last_click
 
             if now >= deadline:
                 raise TimeoutError
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(0.2)
 
 
 _minters: dict[str, _Minter] = {}
