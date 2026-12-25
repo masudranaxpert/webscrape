@@ -145,6 +145,9 @@ function termPayload(buf, t) {
 
 function psQuote(s) { return "'" + s.replace(/'/g, "''") + "'"; }
 
+// cross-platform sleep (Windows has no `sleep` command)
+function sleepSync(ms) { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
+
 function launchTest(dllDir, key) {
   const exe = path.join(dllDir, "chrome.exe");
   const prof = path.join(dllDir, ".repatch_verify");
@@ -153,14 +156,14 @@ function launchTest(dllDir, key) {
   const kill = `Get-Process chrome -EA SilentlyContinue | ? {$_.Path -like ${psQuote(filt)}} | Stop-Process -Force`;
   console.log("[verify] killing old instances ...");
   try { execSync(`powershell -NoProfile -Command ${psQuote(kill)}`); } catch {}
-  execSync("sleep 2");
+  sleepSync(2000);
   try { fs.rmSync(prof, { recursive: true, force: true }); } catch {}
   const env = Object.assign({}, process.env);
   if (key) env.CLOAKBROWSER_LICENSE_KEY = key;
   console.log("[verify] launching with fresh profile ...");
   spawn(exe, ["--user-data-dir=" + prof, "--no-first-run", "--no-default-browser-check"],
     { env, detached: true, stdio: "ignore" }).unref();
-  execSync("sleep 10");
+  sleepSync(10000);
   let ids = "";
   try {
     ids = execSync(`powershell -NoProfile -Command ${psQuote(

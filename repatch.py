@@ -331,7 +331,6 @@ def main():
         # A) terminate trampoline
         if term is not None and is_term_orig(buf, term):
             payload = term_payload(buf, term)
-            os.write(fd, payload) if False else None
             os.lseek(fd, term, os.SEEK_SET)
             os.write(fd, payload)
             print("[A] terminate guard written @ 0x%X (32 bytes)" % term)
