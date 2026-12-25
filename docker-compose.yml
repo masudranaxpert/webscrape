@@ -39,6 +39,7 @@ services:
     environment:
       WARP_INSTANCES: "1"
       WARP_CONNECT_TIMEOUT: "30"
+      WARP_ROTATE_INTERVAL_SEC: "${WARP_ROTATE_INTERVAL_SEC:-86400}"
       # gost defaults to 10 concurrent connections and 10 req/s: one Chromium page load exhausts that, after which
       # the :8080 proxy stops answering CONNECT (every default-egress request times out) while the WARP tunnel itself
       # stays healthy. A browser keeps up to 32 sockets per proxy, so leave generous headroom.
@@ -46,13 +47,22 @@ services:
       PROXY_MAX_RPS: "1000"
     volumes:
       - warp-data:/var/lib/cloudflare-warp
-    # Self-healing: the :8080 gost proxy can wedge (stops answering CONNECT) while the WARP tunnel stays up. After 6
-    # failed checks in a row (90 s) the check kills that gost; it is the entrypoint's foreground process, so the
-    # container exits and `restart` brings up a fresh one. Before gost starts, pkill matches nothing.
+    # Self-healing + daily WARP IP/subnet rotation:
+    # 1) If the :8080 gost proxy wedges for 6 checks (90s), restart it.
+    # 2) Every WARP_ROTATE_INTERVAL_SEC (default 86400s = daily), clear registration and restart warp to try a fresh subnet/IP.
     healthcheck:
       test:
         - CMD-SHELL
         - >-
+          now=$$(date +%s);
+          rot_file=/var/lib/cloudflare-warp/.last_rotate;
+          if [ ! -f "$$rot_file" ]; then echo "$$now" > "$$rot_file";
+          elif [ $$((now - $$(cat "$$rot_file" 2>/dev/null || echo $$now))) -ge $${WARP_ROTATE_INTERVAL_SEC:-86400} ]; then
+            echo "$$now" > "$$rot_file";
+            rm -f /var/lib/cloudflare-warp/reg.json;
+            pkill -f 'http://[:]8080' || true;
+            exit 1;
+          fi;
           if curl -fsS --max-time 5 -x http://127.0.0.1:8080 https://www.cloudflare.com/cdn-cgi/trace | grep -qE 'warp=(on|plus)';
           then rm -f /tmp/hc_fail; exit 0; fi;
           n=$$(( $$(cat /tmp/hc_fail 2>/dev/null || echo 0) + 1 )); echo $$n > /tmp/hc_fail;

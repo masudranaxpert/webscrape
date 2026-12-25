@@ -28,6 +28,7 @@ from app.core.config import (
     BROWSER_JOB_OVERHEAD_SEC,
     BROWSER_LICENSED_LIFETIME_SEC,
     BROWSER_MAX_LIFETIME_SEC,
+    BROWSER_MAX_RSS_MB,
     BROWSER_QUEUE_TIMEOUT_SEC,
     MAX_BROWSERS,
     MAX_TABS,
@@ -216,6 +217,44 @@ def _reap_orphan_chromium(active_driver_pids: set[int]) -> int:
             except Exception:
                 continue
     return killed
+
+
+def _chromium_rss_mb() -> float:
+    """Total resident memory (MB) used by all Chromium processes on Linux."""
+    proc_root = Path("/proc")
+    if os.name == "nt" or not proc_root.exists():
+        return 0.0
+    total_kb = 0
+    for entry in proc_root.glob("[0-9]*"):
+        try:
+            cmd = (entry / "cmdline").read_bytes().decode(errors="replace")
+            if "/.cloakbrowser/chromium-" not in cmd:
+                continue
+            for line in (entry / "status").read_text(errors="replace").splitlines():
+                if line.startswith("VmRSS:"):
+                    total_kb += int(line.split()[1])
+                    break
+        except Exception:
+            continue
+    return total_kb / 1024.0
+
+
+def _cleanup_stale_tmp_profiles(max_age_sec: float = 600.0) -> int:
+    """Remove orphaned /tmp/playwright_chromiumdev_profile-* dirs older than max_age_sec."""
+    import shutil
+    tmp_root = Path("/tmp")
+    if os.name == "nt" or not tmp_root.is_dir():
+        return 0
+    now = time.time()
+    removed = 0
+    for d in tmp_root.glob("playwright_chromiumdev_profile-*"):
+        try:
+            if d.is_dir() and (now - d.stat().st_mtime) >= max_age_sec:
+                shutil.rmtree(d, ignore_errors=True)
+                removed += 1
+        except Exception:
+            continue
+    return removed
 
 
 class BrowserPool:
@@ -954,6 +993,24 @@ class BrowserPool:
             reaped = await asyncio.to_thread(_reap_orphan_chromium, active_pids)
             if reaped:
                 logger.warning("Reaped %d orphaned Chromium/crashpad process(es)", reaped)
+            cleaned = await asyncio.to_thread(_cleanup_stale_tmp_profiles, 600.0)
+            if cleaned:
+                logger.info("Cleaned %d stale /tmp/playwright_chromiumdev_profile-* dir(s)", cleaned)
+
+        # Self-healing RAM cap: if total Chromium RSS exceeds BROWSER_MAX_RSS_MB, mark oldest worker for recycle
+        if BROWSER_MAX_RSS_MB > 0:
+            rss_mb = await asyncio.to_thread(_chromium_rss_mb)
+            if rss_mb > BROWSER_MAX_RSS_MB:
+                async with self._cond:
+                    candidates = sorted(self._workers.values(), key=lambda w: (w.active > 0, w.created_at))
+                    if candidates:
+                        target = candidates[0]
+                        logger.warning(
+                            "Chromium RSS %.0f MB > %d MB cap; marking %s worker (active=%d) for recycle",
+                            rss_mb, BROWSER_MAX_RSS_MB, mask_proxy(target.proxy), target.active,
+                        )
+                        target.poisoned = True
+                        self._cond.notify_all()
 
     async def _maintenance_loop(self) -> None:
         await asyncio.sleep(_MAINTENANCE_FIRST_SEC)
