@@ -1,0 +1,56 @@
+name: Patch CloakBrowser
+
+# Push to this branch (or run manually) → download the latest CloakBrowser
+# stealth binary (license-validated) → extract → license-remove → package →
+# publish the patched browser as a release asset.
+on:
+  push:
+    branches: [cloakbrowser-patch]
+  workflow_dispatch:
+
+jobs:
+  patch:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install cloakbrowser package
+        run: npm install cloakbrowser
+
+      - name: Download + extract stealth binary (license-validated)
+        shell: pwsh
+        env:
+          CLOAK_LICENSE_KEY: ${{ secrets.CLOAK_LICENSE_KEY }}
+        run: |
+          $out = node tools/download_binary.js
+          Write-Host $out
+          $line = $out | Select-String "BINARY_DIR=" | Select-Object -Last 1
+          if (-not $line) { throw "BINARY_DIR not found in download_binary.js output" }
+          $dir = $line.Line.Split("=")[1].Trim()
+          Write-Host "Binary dir: $dir"
+          New-Item -ItemType Directory -Force -Path extracted | Out-Null
+          Copy-Item -Recurse -Force "$dir\*" extracted/
+
+      - name: Patch (license removal)
+        run: py -3 repatch.py --dir extracted
+
+      - name: Package patched browser
+        shell: pwsh
+        run: 7z a -tt7z -mx=9 cloakbrowser-patched.7z extracted/*
+
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: cloakbrowser-patched.7z
+          tag_name: patched-${{ github.run_number }}
+          name: Patched CloakBrowser (build ${{ github.run_number }})
+          body: |
+            License-free patched CloakBrowser (stealth Chromium).
+
+            - Downloaded via the `cloakbrowser` package (license-validated, signed CDN)
+            - License removed by `repatch.py` (signature-based: terminate guard + BlockUntil ret + 3 NOPs)
+            - Unleashed: window opens, unlimited sessions, zero server round-trips
