@@ -11,7 +11,7 @@ const fs = require("fs");
 const path = require("path");
 const { execFileSync, execSync, spawn } = require("child_process");
 
-const DEFAULT_KEY = "cb_cf0d747fb8e741658cde7d41021ece12";
+const DEFAULT_KEY = process.env.CLOAK_LICENSE_KEY;  // --verify only; env or --key
 
 // BlockUntil fast-path guard (LicenseRuntime 0xE0 / 0x122 / 0x123)
 const GUARD1 = Buffer.from("80B9E000000000", "hex"); // cmpb $0x0,0xe0(%rcx)
@@ -25,7 +25,11 @@ const PROLOGUE_PATCHED = Buffer.from("C357415641545657534881ECF8000000", "hex");
 // terminate trampoline
 const TERM_HEAD = Buffer.from("564883EC2089CEFF15", "hex");
 const TERM_MID = Buffer.from("4889C189F2FF", "hex");
-const TERM_PATCHED = Buffer.from("5689CE83E94C83F9037E11FF15", "hex");
+// 76 = JBE (unsigned): only 0x4C-0x4F skip; a code < 0x4C wraps huge and
+// terminates normally. (Old 7E = JLE (signed) also skipped code < 0x4C —
+// kept as TERM_PATCHED_OLD so an already-patched dll still verifies.)
+const TERM_PATCHED = Buffer.from("5689CE83E94C83F9037611FF15", "hex");
+const TERM_PATCHED_OLD = Buffer.from("5689CE83E94C83F9037E11FF15", "hex");
 const TERM_TAIL = Buffer.from("5EC3CCCC", "hex");
 
 function textBounds(buf) {
@@ -106,7 +110,9 @@ const isTermOrig = (buf, t) =>
   buf.compare(TERM_HEAD, 0, 9, t, t + 9) === 0 &&
   buf.compare(TERM_MID, 0, 7, t + 13, t + 20) === 0 &&
   buf[t + 24] === 0xCC;
-const isTermPatched = (buf, t) => buf.compare(TERM_PATCHED, 0, 13, t, t + 13) === 0;
+const isTermPatched = (buf, t) =>
+  buf.compare(TERM_PATCHED, 0, 13, t, t + 13) === 0 ||
+  buf.compare(TERM_PATCHED_OLD, 0, 13, t, t + 13) === 0;
 
 function findTerminate(buf, ts, te, entry) {
   const lo = Math.max(ts, entry - 0x10000), hi = Math.min(te, entry + 0x10000);
@@ -210,7 +216,9 @@ function main() {
     console.log("Terminate trampoline: 0x" + term.toString(16) + " (" + kind + ")");
   } else console.log("[!] Terminate trampoline NOT FOUND");
 
-  if (flags.has("--scan")) { console.log("--scan: done (no writes)"); process.exit(entry && start !== null && term !== null ? 0 : 1); }
+  const already = buf[entry] === 0xC3 && term !== null && isTermPatched(buf, term) && blockCalls.length === 0;
+  if (flags.has("--scan")) { console.log("--scan: done (no writes)"); process.exit(entry && (start !== null || already) && term !== null ? 0 : 1); }
+  if (start === null && !already) { console.error("[!] Start NOT FOUND (fail-closed)"); process.exit(1); }
 
   if (!flags.has("--no-backup")) {
     const bak = dll + ".bak";

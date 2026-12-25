@@ -11,6 +11,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: patch-cloakbrowser
+  cancel-in-progress: true
+
 jobs:
   patch:
     runs-on: windows-latest
@@ -29,21 +33,23 @@ jobs:
         env:
           CLOAK_LICENSE_KEY: ${{ secrets.CLOAK_LICENSE_KEY }}
         run: |
-          $out = node tools/download_binary.js
+          $out = node tools/download_binary.mjs
           Write-Host $out
           $line = $out | Select-String "BINARY_DIR=" | Select-Object -Last 1
-          if (-not $line) { throw "BINARY_DIR not found in download_binary.js output" }
-          $dir = $line.Line.Split("=")[1].Trim()
+          if (-not $line) { throw "BINARY_DIR not found in download_binary.mjs output" }
+          $dir = $line.Line.Split("=",2)[1].Trim()
           Write-Host "Binary dir: $dir"
           New-Item -ItemType Directory -Force -Path extracted | Out-Null
           Copy-Item -Recurse -Force "$dir\*" extracted/
 
       - name: Patch (license removal)
-        run: py -3 repatch.py extracted
+        run: py -3 repatch.py extracted --no-backup
 
       - name: Package patched browser
         shell: pwsh
-        run: 7z a -mx=9 cloakbrowser-patched.7z extracted/*
+        run: |
+          cd extracted
+          7z a -mx=9 ..\cloakbrowser-patched.7z *
 
       - name: Release
         uses: softprops/action-gh-release@v2

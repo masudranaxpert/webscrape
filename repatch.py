@@ -47,7 +47,7 @@ import sys
 import time
 from collections import Counter
 
-DEFAULT_KEY = "cb_cf0d747fb8e741658cde7d41021ece12"
+DEFAULT_KEY = os.environ.get("CLOAK_LICENSE_KEY")  # --verify only; env or --key
 
 # ---------------------------------------------------------------- signatures
 
@@ -79,8 +79,13 @@ PROLOGUE_PATCHED = bytes.fromhex("C357415641545657534881ECF8000000")
 #   CC                int3
 TERM_HEAD = bytes.fromhex("564883EC2089CEFF15")
 TERM_MID = bytes.fromhex("4889C189F2FF")
-# Terminate trampoline, patched (32 bytes): guard 0x4C-0x4F -> skip
-TERM_PATCHED = bytes.fromhex("5689CE83E94C83F9037E11FF15")
+# Terminate trampoline, patched (32 bytes): guard 0x4C-0x4F -> skip.
+# 76 = JBE (unsigned): (code-0x4C) <= 3 only for 0x4C-0x4F; a code < 0x4C
+# wraps to a huge unsigned value and terminates normally. (The old 7E = JLE
+# (signed) also skipped every code < 0x4C — kept as TERM_PATCHED_OLD so an
+# already-patched dll still verifies.)
+TERM_PATCHED = bytes.fromhex("5689CE83E94C83F9037611FF15")
+TERM_PATCHED_OLD = bytes.fromhex("5689CE83E94C83F9037E11FF15")
 TERM_PAYLOAD_TAIL = bytes.fromhex("5EC3CCCC")  # pop rsi; ret; cc cc
 
 
@@ -183,7 +188,7 @@ def is_term_orig(buf, t):
 
 
 def is_term_patched(buf, t):
-    return buf[t:t + 13] == TERM_PATCHED
+    return buf[t:t + 13] in (TERM_PATCHED, TERM_PATCHED_OLD)
 
 
 def find_terminate(buf, ts, te, entry):
@@ -315,9 +320,18 @@ def main():
     else:
         print("[!] Terminate trampoline NOT FOUND")
 
+    # already-patched detection: entry C3 + term patched + no live callers
+    already = (buf[entry] == 0xC3 and term is not None
+               and is_term_patched(buf, term) and not block_calls)
+
     if args.scan:
         print("--scan: done (no writes)")
-        return 0 if (entry and start and term) else 1
+        return 0 if (entry and (start or already) and term) else 1
+
+    # fail-closed: a layout shift that hides Start must not ship a
+    # phone-home build with a green CI (unless already patched)
+    if not start and not already:
+        sys.exit("[!] Start NOT FOUND (fail-closed)")
 
     # ---- apply ----
     if not args.no_backup:

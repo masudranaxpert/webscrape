@@ -27,7 +27,7 @@ CloakBrowser's license runtime is compiled into `chrome.dll`
 
 | # | File offset | Change | Effect |
 |---|---|---|---|
-| **A** | `0x8F583B0` | terminate trampoline 25→32 B; codes **0x4C–0x4F** → `pop rsi; ret` (skip TerminateProcess) | license terminate neutralized |
+| **A** | `0x8F583B0` | terminate trampoline 25→32 B; codes **0x4C–0x4F** → `pop rsi; ret` (skip TerminateProcess). `76` = **JBE (unsigned)** so a code < 0x4C wraps huge and still terminates (the old `7E` = JLE (signed) also skipped every code < 0x4C) | license terminate neutralized |
 | **B** | `0x9BDB0F0` | byte0 `41` → **`C3`** (ret) | `BlockUntilFingerprintTableKeyResolved` returns instantly (31 s block broken) |
 | **C** | `0x6AC6C11` (Start), `0x6AC6C5F` + `0x6B0E777` (BlockUntil) | `E8 …` → **`9090909090`** (NOP) | **license runtime never initializes** |
 
@@ -36,7 +36,7 @@ CloakBrowser's license runtime is compiled into `chrome.dll`
 - Guard: `56 48 83 ec 20 89 ce ff 15 eb a1 27 0c 48 89 c1 89 f2 ff 15 c8 a9 27 0c cc`
 - Calls: `e8 7a 4f 11 03`, `e8 8c 44 11 03`, `e8 74 c9 0c 03`
 
-**Patch A bytes:** `5689ce83e94c83f9037e11ff15e7a1270c4889c189f2ff15c4a9270c5ec3cccc`
+**Patch A bytes:** `5689ce83e94c83f9037611ff15e7a1270c4889c189f2ff15c4a9270c5ec3cccc` (JBE; the old signed JLE variant `…7e11…` still verifies)
 
 **Address math (chrome.dll, image base 0x180000000):**
 
@@ -66,8 +66,9 @@ are located by **instruction shape**, not hardcoded offsets:
 py -3 repatch.py <path> --scan        # report only
 py -3 repatch.py <path>               # patch (with backup)
 py -3 repatch.py <path> --verify      # patch + launch test
-py -3 repatch.py <path> --no-backup --key cb_...
+py -3 repatch.py <path> --no-backup
 node repatch.js <path>                # Node twin (same logic)
+# --verify launch key: env CLOAK_LICENSE_KEY or --key (no key is committed)
 ```
 
 **Applies:** A (terminate guard) + B (BlockUntil ret) + C (3 NOPs), byte-verified.
@@ -86,13 +87,20 @@ node repatch.js <path>                # Node twin (same logic)
 3. **`node tools/download_binary.js`** — `ensureBinary(CLOAK_LICENSE_KEY)` →
    downloads + extracts the **license-validated, signed binary** from the
    cloakbrowser.dev CDN → `BINARY_DIR=<...>/chromium-<ver>-pro/` → copied to `extracted/`
-4. **`py -3 repatch.py extracted`** — license removal
-5. **`7z a cloakbrowser-patched.7z extracted/*`** — package
+4. **`py -3 repatch.py extracted --no-backup`** — license removal (no `.bak` shipped)
+5. **`cd extracted && 7z a ../cloakbrowser-patched.7z *`** — package (flat layout)
 6. **`softprops/action-gh-release@v2`** — **publishes the patched browser as a release asset**
 
 **License key:** the GitHub **secret** `CLOAK_LICENSE_KEY` →
 in the workflow `${{ secrets.CLOAK_LICENSE_KEY }}` → `ensureBinary` →
-`validateLicense(key)` → signed CDN binary. **The key is never in the code — it's a secret.**
+`validateLicense(key)` → signed CDN binary. **The key is never in the code — it's a secret**
+(the patchers read it from env/`--key` only, for `--verify`).
+
+**Fail-closed:** the apply path exits 1 if `Start` can't be located (unless the dll is
+already patched) — a layout shift can't silently ship a phone-home build with green CI.
+
+**Concurrency:** `group: patch-cloakbrowser, cancel-in-progress: true` — a second push
+cancels the first run.
 
 **Permissions:** `permissions: contents: write` (needed to create the release).
 
@@ -163,6 +171,10 @@ in the workflow `${{ secrets.CLOAK_LICENSE_KEY }}` → `ensureBinary` →
 | Port 8765 EADDRINUSE | stale trap node | kill the trap node |
 | 7z "Unsupported archive type" | `-tt7z` bad flag | drop the flag (the `.7z` extension infers the type) |
 | Release "token does not have permission" | default `contents: read` | add `permissions: contents: write` |
+| Release contains the 364 MB `chrome.dll.bak` | repatch without `--no-backup` | `--no-backup` in CI |
+| `--scan` exits 1 on a healthy patched dll | Start callers are NOPed | the `already` detection (entry C3 + term patched + no callers) → exit 0 |
+| Patch A skips TerminateProcess for codes < 0x4C too | signed `7E` (JLE) | unsigned `76` (JBE) |
+| `node tools/download_binary.js` ESM error | no package.json, auto-detect | `.mjs` extension |
 
 ---
 
